@@ -1,0 +1,23 @@
+name: Build Mac app
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install customtkinter requests beautifulsoup4 pyinstaller
+      - run: pyinstaller --windowed --noconfirm --name "BC Lead Finder" --collect-all customtkinter app.py
+      - run: ditto -c -k --keepParent "dist/BC Lead Finder.app" BCLeadFinder-mac.zip
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0
+          name: BC Lead Finder for Mac
+          files: BCLeadFinder-mac.zip
