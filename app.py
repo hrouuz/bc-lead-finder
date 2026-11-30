@@ -52,14 +52,26 @@ def quick_rate(t):
     if u.startswith("http://"): return w, 80, "Not secure (likely outdated)"
     return w, 20, "Has a website (not checked yet)"
 
+ERR = [""]
+SERVERS = ("https://overpass-api.de/api/interpreter", "https://overpass.private.coffee/api/interpreter", "https://overpass.kumi.systems/api/interpreter")
+OSM_UA = {"User-Agent": "BCLeadFinder/1.0 (personal lead research app)"}
+
 def fetch_osm(city, cats):
     b = CITIES[city]; sel = [s for c in cats for s in SEL[c]]
-    q = "[out:json][timeout:60];(" + "".join(f'nwr{s}["name"]({",".join(map(str,b))});' for s in sel) + ");out center tags 1500;"
-    for url in ("https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"):
-        try:
-            r = requests.post(url, data={"data": q}, timeout=90); r.raise_for_status(); return r.json()["elements"]
-        except Exception: pass
-    return None
+    q = "[out:json][timeout:60];(" + "".join(f'nwr{s}["name"]({",".join(map(str,b))});' for s in sel) + ");out tags center 1500;"
+    errs = []
+    for url in SERVERS:
+        host = url.split("/")[2]
+        for attempt in range(2):
+            try:
+                r = requests.post(url, data={"data": q}, headers=OSM_UA, timeout=120)
+                if r.status_code == 200: return r.json()["elements"]
+                errs.append(f"{host} replied {r.status_code}")
+                if r.status_code not in (429, 504): break
+                time.sleep(6)
+            except Exception as e:
+                errs.append(f"{host}: {type(e).__name__}"); break
+    ERR[0] = "; ".join(errs[:3]); return None
 
 def save_osm(city, elements):
     with LOCK:
@@ -193,7 +205,7 @@ class App(ctk.CTk):
         s.msg.configure(text="Searching OpenStreetMap…"); city = s.city.get()
         def run():
             el = fetch_osm(city, cats)
-            if el is None: s.after(0, lambda: s.msg.configure(text="Search failed. Check your internet and try again in a minute.")); return
+            if el is None: s.after(0, lambda: s.msg.configure(text="Search failed (" + ERR[0] + "). Try again in a minute.")); return
             save_osm(city, el); s.after(0, lambda: (s.msg.configure(text=f"Done: {len(el)} businesses found."), s.refresh()))
         threading.Thread(target=run, daemon=True).start()
 
