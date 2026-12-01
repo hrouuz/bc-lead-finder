@@ -1,3 +1,4 @@
+
 name: Build Mac app
 on:
   push:
@@ -13,11 +14,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Stamp version
+        run: |
+          sed -i '' "s/^VERSION = .*/VERSION = \"1.0.${{ github.run_number }}\"/" app.py
+          grep '^VERSION' app.py
       - run: pip install customtkinter requests beautifulsoup4 pyinstaller
       - run: pyinstaller --windowed --noconfirm --name "BC Lead Finder" --collect-all customtkinter app.py
       - run: ditto -c -k --keepParent "dist/BC Lead Finder.app" BCLeadFinder-mac.zip
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0
-          name: BC Lead Finder for Mac
+          tag_name: v1.0.${{ github.run_number }}
+          name: BC Lead Finder v1.0.${{ github.run_number }}
           files: BCLeadFinder-mac.zip
