@@ -1,11 +1,12 @@
 """BC Lead Finder: finds BC businesses (OpenStreetMap, free), ranks them as website leads,
 checks their real websites and looks for public emails. Data is saved in ~/BCLeadFinder/leads.db"""
-import sqlite3, threading, re, csv, os, sys, time, datetime, webbrowser, tempfile, subprocess, shlex
+import base64, io, sqlite3, threading, re, csv, os, sys, time, datetime, webbrowser, tempfile, subprocess, shlex
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 import customtkinter as ctk
+from PIL import Image
 from tkinter import ttk, filedialog, messagebox
 
 VERSION = "1.0.0"
@@ -13,8 +14,11 @@ REPO = "hrouuz/bc-lead-finder"
 HOME = os.path.join(os.path.expanduser("~"), "BCLeadFinder"); os.makedirs(HOME, exist_ok=True)
 DB = sqlite3.connect(os.path.join(HOME, "leads.db"), check_same_thread=False); DB.row_factory = sqlite3.Row
 DB.execute("""CREATE TABLE IF NOT EXISTS biz(id TEXT PRIMARY KEY,name,cat,city,lat,lon,phone,email,addr,site,hours,
-label,score INT,issues DEFAULT '',status DEFAULT 'New',notes DEFAULT '',deep INT DEFAULT 0)"""); DB.commit()
+label,score INT,issues DEFAULT '',status DEFAULT 'New',notes DEFAULT '',deep INT DEFAULT 0, fav INT DEFAULT 0)"""); DB.commit()
+try: DB.execute("ALTER TABLE biz ADD COLUMN fav INT DEFAULT 0"); DB.commit()
+except sqlite3.OperationalError: pass
 LOCK = threading.Lock()
+LOGO_B64 = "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"
 CITIES = {"Vancouver":(49.20,-123.23,49.32,-123.02),"Victoria":(48.38,-123.55,48.55,-123.28),"Kelowna":(49.80,-119.57,49.97,-119.35),
 "Surrey":(49.00,-122.90,49.25,-122.68),"Burnaby":(49.19,-123.03,49.29,-122.89),"Richmond":(49.08,-123.20,49.20,-123.05),
 "Nanaimo":(49.10,-124.05,49.25,-123.90),"Kamloops":(50.62,-120.50,50.75,-120.25),"Prince George":(53.85,-122.90,53.95,-122.65),
@@ -128,7 +132,8 @@ class App(ctk.CTk):
     def __init__(s):
         super().__init__(); s.title(f"BC Lead Finder {VERSION}"); s.geometry("1300x800"); ctk.set_appearance_mode("system"); s.cur = None
         top = ctk.CTkFrame(s); top.pack(fill="x", padx=14, pady=(14, 6))
-        ctk.CTkLabel(top, text="BC Lead Finder", font=("Helvetica", 24, "bold")).pack(side="left", padx=12, pady=10)
+        s.logo = ctk.CTkImage(Image.open(io.BytesIO(base64.b64decode(LOGO_B64))), size=(46, 46))
+        ctk.CTkLabel(top, image=s.logo, text="  BC Lead Finder", compound="left", font=("Helvetica", 24, "bold")).pack(side="left", padx=12, pady=8)
         s.city = ctk.CTkOptionMenu(top, values=list(CITIES), command=lambda v: s.refresh()); s.city.pack(side="left", padx=6)
         ctk.CTkButton(top, text="Find businesses", fg_color="#e8553f", hover_color="#c9432f", command=s.search).pack(side="left", padx=6)
         ctk.CTkButton(top, text="Check websites + find emails", fg_color="#1f7a5c", hover_color="#17604a", command=s.deepcheck).pack(side="left", padx=6)
@@ -143,23 +148,26 @@ class App(ctk.CTk):
         s.rank = ctk.CTkSegmentedButton(ff, values=["All", "Hot", "Warm", "Cool"], command=lambda v: s.refresh()); s.rank.set("All"); s.rank.pack(side="left", padx=10, pady=8)
         s.stf = ctk.CTkOptionMenu(ff, values=["All status"] + STAT, command=lambda v: s.refresh()); s.stf.pack(side="left", padx=6)
         s.q = ctk.CTkEntry(ff, placeholder_text="Search by name…", width=240); s.q.pack(side="left", padx=6); s.q.bind("<KeyRelease>", lambda e: s.refresh())
+        s.favonly = False
+        s.favbtn = ctk.CTkButton(ff, text="★ Favourites", width=120, fg_color="transparent", border_width=2, border_color="#f5b301", text_color="#f5b301", hover_color="#3a3320", command=s.togglefav); s.favbtn.pack(side="left", padx=10)
         s.stats = ctk.CTkLabel(ff, text=""); s.stats.pack(side="right", padx=12)
         body = ctk.CTkFrame(s, fg_color="transparent"); body.pack(fill="both", expand=True, padx=14, pady=(4, 14))
         left = ctk.CTkFrame(body); left.pack(side="left", fill="both", expand=True)
         dark = ctk.get_appearance_mode() == "Dark"; bg, fg = ("#1c2b38", "#e6eef3") if dark else ("#ffffff", "#12283a")
         st = ttk.Style(); st.theme_use("clam"); st.configure("Treeview", background=bg, fieldbackground=bg, foreground=fg, rowheight=30, font=("Helvetica", 13), borderwidth=0)
         st.configure("Treeview.Heading", font=("Helvetica", 12, "bold")); st.map("Treeview", background=[("selected", "#4a6b82")])
-        cols = ("score", "rank", "name", "cat", "label", "status")
+        cols = ("fav", "score", "rank", "name", "cat", "label", "status")
         s.tv = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
-        HEAD = {"score": "Score", "rank": "Rank", "name": "Name", "cat": "Category", "label": "Website status", "status": "Status"}
-        for c, w in zip(cols, (60, 70, 280, 150, 220, 110)): s.tv.heading(c, text=HEAD[c]); s.tv.column(c, width=w, anchor="w")
+        HEAD = {"fav": "★", "score": "Score", "rank": "Rank", "name": "Name", "cat": "Category", "label": "Website status", "status": "Status"}
+        for c, w in zip(cols, (40, 60, 70, 280, 150, 220, 110)): s.tv.heading(c, text=HEAD[c]); s.tv.column(c, width=w, anchor="w")
         for k, v in COL.items(): s.tv.tag_configure(k, foreground=v)
         sb = ttk.Scrollbar(left, command=s.tv.yview); s.tv.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y", padx=(0, 4), pady=4); s.tv.pack(fill="both", expand=True, padx=(8, 0), pady=8)
-        s.tv.bind("<<TreeviewSelect>>", lambda e: s.show())
+        s.tv.bind("<<TreeviewSelect>>", lambda e: s.show()); s.tv.bind("<Button-1>", s.tvclick)
         s.d = ctk.CTkScrollableFrame(body, width=400); s.d.pack(side="right", fill="y", padx=(12, 0))
         s.name = ctk.CTkLabel(s.d, text="Select a business", font=("Helvetica", 20, "bold"), wraplength=360, justify="left"); s.name.pack(anchor="w", pady=(6, 2))
         s.badge = ctk.CTkLabel(s.d, text="", font=("Helvetica", 13, "bold")); s.badge.pack(anchor="w")
+        s.favd = ctk.CTkButton(s.d, text="☆ Add to favourites", fg_color="#f5b301", text_color="#1a1a1a", hover_color="#d99f00", command=lambda: s.cur and s.setfav(s.cur)); s.favd.pack(anchor="w", pady=(8, 0))
         s.info = ctk.CTkLabel(s.d, text="", justify="left", wraplength=360, anchor="w"); s.info.pack(anchor="w", pady=8)
         bf = ctk.CTkFrame(s.d, fg_color="transparent"); bf.pack(anchor="w")
         for i, (t, f) in enumerate([("Copy phone", lambda: s.copy("phone")), ("Copy email", lambda: s.copy("email")), ("Open website", s.site), ("Open map", s.map), ("Copy opener", s.opener)]):
@@ -170,18 +178,40 @@ class App(ctk.CTk):
         s.notes = ctk.CTkTextbox(s.d, height=130, width=360); s.notes.pack(anchor="w"); s.notes.bind("<KeyRelease>", lambda e: s.save())
         s.refresh()
 
+    def togglefav(s):
+        s.favonly = not s.favonly
+        if s.favonly: s.favbtn.configure(text="★ Showing favourites", fg_color="#f5b301", text_color="#1a1a1a", hover_color="#d99f00"); s.msg.configure(text="Showing your favourites from every city.")
+        else: s.favbtn.configure(text="★ Favourites", fg_color="transparent", text_color="#f5b301", hover_color="#3a3320"); s.msg.configure(text="")
+        s.refresh()
+
+    def setfav(s, bid):
+        with LOCK: DB.execute("UPDATE biz SET fav = 1 - fav WHERE id=?", [bid]); DB.commit()
+        if s.cur == bid:
+            b = DB.execute("SELECT fav FROM biz WHERE id=?", [bid]).fetchone()
+            s.favd.configure(text="★ Favourited (click to remove)" if b["fav"] else "☆ Add to favourites")
+        sel = s.tv.selection(); s.refresh()
+        if sel and s.tv.exists(sel[0]): s.tv.selection_set(sel[0])
+
+    def tvclick(s, e):
+        if s.tv.identify("region", e.x, e.y) == "cell" and s.tv.identify_column(e.x) == "#1":
+            row = s.tv.identify_row(e.y)
+            if row: s.setfav(row); return "break"
+
     def rows(s):
         cats = [c for c, v in s.cv.items() if v.get()]
-        if not cats: return []
-        q = f"SELECT * FROM biz WHERE city=? AND cat IN ({','.join('?' * len(cats))}) AND name LIKE ? ORDER BY score DESC, name"
-        out = DB.execute(q, [s.city.get(), *cats, f"%{s.q.get()}%"]).fetchall()
+        if s.favonly: out = DB.execute("SELECT * FROM biz WHERE fav=1 AND name LIKE ? ORDER BY score DESC, name", [f"%{s.q.get()}%"]).fetchall()
+        elif not cats: return []
+        else:
+            q = f"SELECT * FROM biz WHERE city=? AND cat IN ({','.join('?' * len(cats))}) AND name LIKE ? ORDER BY score DESC, name"
+            out = DB.execute(q, [s.city.get(), *cats, f"%{s.q.get()}%"]).fetchall()
         return [r for r in out if (s.rank.get() == "All" or kl(r["score"]) == s.rank.get()) and (s.stf.get() == "All status" or r["status"] == s.stf.get())]
 
     def refresh(s):
         s.tv.delete(*s.tv.get_children()); rs = s.rows()
-        for r in rs: s.tv.insert("", "end", iid=r["id"], values=(r["score"], kl(r["score"]), r["name"], r["cat"], r["label"], r["status"]), tags=(kl(r["score"]),))
+        for r in rs: s.tv.insert("", "end", iid=r["id"], values=("★" if r["fav"] else "", r["score"], kl(r["score"]), r["name"], r["cat"], r["label"], r["status"]), tags=(kl(r["score"]),))
         allc = DB.execute("SELECT score,site,status FROM biz WHERE city=?", [s.city.get()]).fetchall()
-        s.stats.configure(text=f"Showing {len(rs)}  |  Hot leads {sum(r['score'] >= 85 for r in allc)}  |  No website {sum(not r['site'] for r in allc)}  |  Contacted {sum(r['status'] != 'New' for r in allc)}")
+        nf = DB.execute("SELECT COUNT(*) FROM biz WHERE fav=1").fetchone()[0]
+        s.stats.configure(text=f"Showing {len(rs)}  |  Favourites {nf}  |  Hot leads {sum(r['score'] >= 85 for r in allc)}  |  No website {sum(not r['site'] for r in allc)}  |  Contacted {sum(r['status'] != 'New' for r in allc)}")
 
     def show(s):
         sel = s.tv.selection()
@@ -189,6 +219,7 @@ class App(ctk.CTk):
         b = DB.execute("SELECT * FROM biz WHERE id=?", [sel[0]]).fetchone(); s.cur = b["id"]; k = kl(b["score"])
         s.name.configure(text=b["name"]); s.badge.configure(text=f"{k} lead  {b['score']}/100  ·  {b['label']}", text_color=COL[k])
         s.info.configure(text=f"Category: {b['cat']}\nPhone: {b['phone'] or 'Not listed'}\nEmail: {b['email'] or 'No public email found'}\nAddress: {b['addr'] or 'Not listed'}\nWebsite: {b['site'] or 'None'}\nHours: {b['hours'] or 'Not listed'}" + (f"\nIssues found: {b['issues']}" if b["issues"] else ""))
+        s.favd.configure(text="★ Favourited (click to remove)" if b["fav"] else "☆ Add to favourites")
         s.status.set(b["status"]); s.notes.delete("1.0", "end"); s.notes.insert("1.0", b["notes"] or "")
 
     def save(s):
@@ -278,8 +309,8 @@ open "$APP"
         p = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="bc-leads.csv")
         if not p: return
         with open(p, "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.writer(f); w.writerow(["Name", "Category", "Rank", "Score", "Status of website", "Phone", "Email", "Address", "Website", "Issues", "Tracking", "Notes"])
-            for r in s.rows(): w.writerow([r["name"], r["cat"], kl(r["score"]), r["score"], r["label"], r["phone"], r["email"], r["addr"], r["site"], r["issues"], r["status"], r["notes"]])
+            w = csv.writer(f); w.writerow(["Name", "Category", "Rank", "Score", "Status of website", "Phone", "Email", "Address", "Website", "Issues", "Tracking", "Notes", "Favourite"])
+            for r in s.rows(): w.writerow([r["name"], r["cat"], kl(r["score"]), r["score"], r["label"], r["phone"], r["email"], r["addr"], r["site"], r["issues"], r["status"], r["notes"], "Yes" if r["fav"] else ""])
         s.msg.configure(text="Exported.")
 
 if __name__ == "__main__": App().mainloop()
