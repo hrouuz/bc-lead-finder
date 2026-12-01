@@ -18,7 +18,7 @@ jobs:
         run: |
           sed -i '' "s/^VERSION = .*/VERSION = \"1.0.${{ github.run_number }}\"/" app.py
           grep '^VERSION' app.py
-      - run: pip install customtkinter requests beautifulsoup4 pyinstaller
+      - run: pip install customtkinter requests beautifulsoup4 pillow pyinstaller
       - run: pyinstaller --windowed --noconfirm --name "BC Lead Finder" --collect-all customtkinter app.py
       - run: ditto -c -k --keepParent "dist/BC Lead Finder.app" BCLeadFinder-mac.zip
       - uses: softprops/action-gh-release@v2
