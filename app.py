@@ -1,13 +1,15 @@
 """BC Lead Finder: finds BC businesses (OpenStreetMap, free), ranks them as website leads,
 checks their real websites and looks for public emails. Data is saved in ~/BCLeadFinder/leads.db"""
-import sqlite3, threading, re, csv, os, time, datetime, webbrowser
+import sqlite3, threading, re, csv, os, sys, time, datetime, webbrowser, tempfile, subprocess, shlex
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 import customtkinter as ctk
-from tkinter import ttk, filedialog
+from tkinter import ttk, filedialog, messagebox
 
+VERSION = "1.0.0"
+REPO = "hrouuz/bc-lead-finder"
 HOME = os.path.join(os.path.expanduser("~"), "BCLeadFinder"); os.makedirs(HOME, exist_ok=True)
 DB = sqlite3.connect(os.path.join(HOME, "leads.db"), check_same_thread=False); DB.row_factory = sqlite3.Row
 DB.execute("""CREATE TABLE IF NOT EXISTS biz(id TEXT PRIMARY KEY,name,cat,city,lat,lon,phone,email,addr,site,hours,
@@ -115,15 +117,23 @@ def pitch(b):
     if l == "Social page only": return f"Hi, I saw {n} is only on social media right now. A simple website would help customers find your hours and services on Google. Can I show you a free draft?"
     return f"Hi, I took a look at {n}'s website and see a few easy ways to make it faster and more modern on phones. Can I send you a quick draft of what that could look like?"
 
+def vtuple(v): return tuple(int(x) for x in re.findall(r"\d+", v))
+
+def latest_release():
+    r = requests.get(f"https://api.github.com/repos/{REPO}/releases/latest", headers=UA, timeout=15); r.raise_for_status()
+    j = r.json(); a = next((a for a in j.get("assets", []) if a["name"].endswith("-mac.zip")), None)
+    return j["tag_name"], (a["browser_download_url"] if a else None)
+
 class App(ctk.CTk):
     def __init__(s):
-        super().__init__(); s.title("BC Lead Finder"); s.geometry("1300x800"); ctk.set_appearance_mode("system"); s.cur = None
+        super().__init__(); s.title(f"BC Lead Finder {VERSION}"); s.geometry("1300x800"); ctk.set_appearance_mode("system"); s.cur = None
         top = ctk.CTkFrame(s); top.pack(fill="x", padx=14, pady=(14, 6))
         ctk.CTkLabel(top, text="BC Lead Finder", font=("Helvetica", 24, "bold")).pack(side="left", padx=12, pady=10)
         s.city = ctk.CTkOptionMenu(top, values=list(CITIES), command=lambda v: s.refresh()); s.city.pack(side="left", padx=6)
         ctk.CTkButton(top, text="Find businesses", fg_color="#e8553f", hover_color="#c9432f", command=s.search).pack(side="left", padx=6)
         ctk.CTkButton(top, text="Check websites + find emails", fg_color="#1f7a5c", hover_color="#17604a", command=s.deepcheck).pack(side="left", padx=6)
         ctk.CTkButton(top, text="Export CSV", fg_color="gray40", command=s.export).pack(side="right", padx=10)
+        ctk.CTkButton(top, text="Check for updates", fg_color="gray40", command=s.update).pack(side="right", padx=4)
         s.msg = ctk.CTkLabel(top, text="Pick a city and categories, then press Find businesses."); s.msg.pack(side="left", padx=12)
         cf = ctk.CTkFrame(s); cf.pack(fill="x", padx=14, pady=4); s.cv = {}
         for c in SEL:
@@ -141,7 +151,8 @@ class App(ctk.CTk):
         st.configure("Treeview.Heading", font=("Helvetica", 12, "bold")); st.map("Treeview", background=[("selected", "#4a6b82")])
         cols = ("score", "rank", "name", "cat", "label", "status")
         s.tv = ttk.Treeview(left, columns=cols, show="headings", selectmode="browse")
-        for c, w in zip(cols, (60, 70, 280, 150, 220, 110)): s.tv.heading(c, text=c.capitalize()); s.tv.column(c, width=w, anchor="w")
+        HEAD = {"score": "Score", "rank": "Rank", "name": "Name", "cat": "Category", "label": "Website status", "status": "Status"}
+        for c, w in zip(cols, (60, 70, 280, 150, 220, 110)): s.tv.heading(c, text=HEAD[c]); s.tv.column(c, width=w, anchor="w")
         for k, v in COL.items(): s.tv.tag_configure(k, foreground=v)
         sb = ttk.Scrollbar(left, command=s.tv.yview); s.tv.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y", padx=(0, 4), pady=4); s.tv.pack(fill="both", expand=True, padx=(8, 0), pady=8)
@@ -223,6 +234,45 @@ class App(ctk.CTk):
             with ThreadPoolExecutor(8) as ex: list(ex.map(one, todo))
             s.after(0, lambda: (s.msg.configure(text="Website check finished."), s.refresh()))
         threading.Thread(target=run, daemon=True).start()
+
+    def update(s):
+        s.msg.configure(text="Checking for updates…")
+        def run():
+            try: tag, url = latest_release()
+            except Exception as e: s.after(0, lambda: s.msg.configure(text=f"Update check failed ({type(e).__name__}).")); return
+            if not url or vtuple(tag) <= vtuple(VERSION): s.after(0, lambda: s.msg.configure(text=f"You're up to date (version {VERSION}).")); return
+            s.after(0, lambda: s.ask_update(tag, url))
+        threading.Thread(target=run, daemon=True).start()
+
+    def ask_update(s, tag, url):
+        if not getattr(sys, "frozen", False): s.msg.configure(text=f"Version {tag} is available, but updating only works in the installed app."); return
+        if not messagebox.askyesno("Update available", f"Version {tag} is available (you have {VERSION}).\nUpdate now? The app will restart. Your leads and notes are kept."):
+            s.msg.configure(text=""); return
+        s.msg.configure(text="Downloading update…")
+        threading.Thread(target=lambda: s.install(url), daemon=True).start()
+
+    def install(s, url):
+        try:
+            app = sys.executable.split(".app/")[0] + ".app"; tmp = tempfile.mkdtemp(prefix="bclf_"); z = os.path.join(tmp, "u.zip")
+            with requests.get(url, stream=True, timeout=60) as r:
+                r.raise_for_status()
+                with open(z, "wb") as f:
+                    for ch in r.iter_content(1 << 20): f.write(ch)
+            subprocess.run(["ditto", "-x", "-k", z, os.path.join(tmp, "x")], check=True)
+            new = next(os.path.join(tmp, "x", n) for n in os.listdir(os.path.join(tmp, "x")) if n.endswith(".app"))
+            sh = os.path.join(tmp, "go.sh")
+            with open(sh, "w") as f:
+                f.write(f'''#!/bin/bash
+while kill -0 {os.getpid()} 2>/dev/null; do sleep 0.5; done
+APP={shlex.quote(app)}; NEW={shlex.quote(new)}
+if mv "$APP" "$APP.old" && mv "$NEW" "$APP"; then rm -rf "$APP.old"; else [ -d "$APP.old" ] && mv "$APP.old" "$APP"; fi
+xattr -dr com.apple.quarantine "$APP" 2>/dev/null
+open "$APP"
+''')
+            subprocess.Popen(["/bin/bash", sh], start_new_session=True)
+            s.after(0, s.destroy)
+        except Exception as e:
+            s.after(0, lambda: s.msg.configure(text=f"Update failed ({type(e).__name__}). Use the manual download instead."))
 
     def export(s):
         p = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="bc-leads.csv")
