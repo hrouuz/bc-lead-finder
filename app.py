@@ -290,44 +290,171 @@ class App(ctk.CTk):
             s.after(0, lambda: (s.msg.configure(text="Website check finished."), s.refresh()))
         threading.Thread(target=run, daemon=True).start()
 
+   
     def update(s):
-        s.msg.configure(text="Checking for updates…")
+        s.msg.configure(text="Checking for updates...")
+
         def run():
-            try: tag, url = latest_release()
-            except Exception as e: s.after(0, lambda: s.msg.configure(text=f"Update check failed ({type(e).__name__}).")); return
-            if not url or vtuple(tag) <= vtuple(VERSION): s.after(0, lambda: s.msg.configure(text=f"You're up to date (version {VERSION}).")); return
-            s.after(0, lambda: s.ask_update(tag, url))
+            try:
+                tag, url = latest_release()
+
+                if vtuple(tag) <= vtuple(VERSION):
+                    s.after(0, lambda: s.msg.configure(
+                        text=f"You're up to date ({VERSION})."))
+                    return
+
+                if not url:
+                    raise RuntimeError("Release has no macOS ZIP.")
+
+                s.after(0, lambda: s.ask_update(tag, url))
+
+            except Exception as e:
+                error = str(e)
+                s.after(0, lambda: s.msg.configure(
+                    text=f"Update check failed: {error}"))
+
         threading.Thread(target=run, daemon=True).start()
 
     def ask_update(s, tag, url):
-        if not getattr(sys, "frozen", False): s.msg.configure(text=f"Version {tag} is available, but updating only works in the installed app."); return
-        if not messagebox.askyesno("Update available", f"Version {tag} is available (you have {VERSION}).\nUpdate now? The app will restart. Your leads and notes are kept."):
-            s.msg.configure(text=""); return
-        s.msg.configure(text="Downloading update…")
-        threading.Thread(target=lambda: s.install(url), daemon=True).start()
+        if not getattr(sys, "frozen", False):
+            s.msg.configure(text="Updates require the packaged app.")
+            return
+
+        if "/AppTranslocation/" in sys.executable:
+            messagebox.showwarning(
+                "Installation required",
+                "Move BC Lead Finder to Applications using Finder, "
+                "then reopen it before updating."
+            )
+            return
+
+        if not messagebox.askyesno(
+            "Update available",
+            f"Version {tag} is available.\n"
+            f"Current version: {VERSION}\n\n"
+            "Install the update now?"
+        ):
+            s.msg.configure(text="Update cancelled.")
+            return
+
+        s.msg.configure(text="Downloading update...")
+        threading.Thread(
+            target=s.install,
+            args=(url,),
+            daemon=True
+        ).start()
 
     def install(s, url):
+        log = os.path.join(HOME, "update.log")
+
         try:
-            app = sys.executable.split(".app/")[0] + ".app"; tmp = tempfile.mkdtemp(prefix="bclf_"); z = os.path.join(tmp, "u.zip")
-            with requests.get(url, stream=True, timeout=60) as r:
+            app = sys.executable.split(".app/")[0] + ".app"
+
+            if "/AppTranslocation/" in app:
+                raise RuntimeError("Application is translocated.")
+
+            if not os.access(os.path.dirname(app), os.W_OK):
+                raise RuntimeError("Application folder is not writable.")
+
+            tmp = tempfile.mkdtemp(prefix="bclf_")
+            z = os.path.join(tmp, "update.zip")
+            extracted = os.path.join(tmp, "extracted")
+
+            with requests.get(url, stream=True, timeout=120) as r:
                 r.raise_for_status()
+
                 with open(z, "wb") as f:
-                    for ch in r.iter_content(1 << 20): f.write(ch)
-            subprocess.run(["ditto", "-x", "-k", z, os.path.join(tmp, "x")], check=True)
-            new = next(os.path.join(tmp, "x", n) for n in os.listdir(os.path.join(tmp, "x")) if n.endswith(".app"))
-            sh = os.path.join(tmp, "go.sh")
+                    for chunk in r.iter_content(1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+
+            subprocess.run(
+                ["/usr/bin/ditto", "-x", "-k", z, extracted],
+                check=True
+            )
+
+            new = next(
+                os.path.join(extracted, name)
+                for name in os.listdir(extracted)
+                if name == "BC Lead Finder.app"
+            )
+
+            executable = os.path.join(
+                new, "Contents", "MacOS", "BC Lead Finder"
+            )
+
+            if not os.path.isfile(executable):
+                raise RuntimeError("Invalid application bundle.")
+
+            sh = os.path.join(tmp, "update.sh")
+
             with open(sh, "w") as f:
                 f.write(f'''#!/bin/bash
-while kill -0 {os.getpid()} 2>/dev/null; do sleep 0.5; done
-APP={shlex.quote(app)}; NEW={shlex.quote(new)}
-if mv "$APP" "$APP.old" && mv "$NEW" "$APP"; then rm -rf "$APP.old"; else [ -d "$APP.old" ] && mv "$APP.old" "$APP"; fi
-xattr -dr com.apple.quarantine "$APP" 2>/dev/null
-open "$APP"
+exec >> {shlex.quote(log)} 2>&1
+
+echo "Update started: $(date)"
+
+APP={shlex.quote(app)}
+NEW={shlex.quote(new)}
+BACKUP="$APP.backup.{os.getpid()}"
+PID={os.getpid()}
+
+for i in {{1..60}}; do
+    if ! kill -0 "$PID" 2>/dev/null; then
+        break
+    fi
+    sleep 0.5
+done
+
+if kill -0 "$PID" 2>/dev/null; then
+    echo "Old application did not close."
+    exit 1
+fi
+
+if ! mv "$APP" "$BACKUP"; then
+    echo "Could not move old application."
+    exit 1
+fi
+
+if ! mv "$NEW" "$APP"; then
+    echo "Installation failed. Restoring backup."
+    mv "$BACKUP" "$APP"
+    open "$APP"
+    exit 1
+fi
+
+if open "$APP"; then
+    echo "New application launch requested."
+    echo "Backup retained at $BACKUP"
+else
+    echo "Could not launch the new application."
+    mv "$APP" "$APP.failed.{os.getpid()}"
+    mv "$BACKUP" "$APP"
+    open "$APP"
+    exit 1
+fi
+
+echo "Update finished: $(date)"
 ''')
-            subprocess.Popen(["/bin/bash", sh], start_new_session=True)
+
+            with open(log, "a") as output:
+                subprocess.Popen(
+                    ["/bin/bash", sh],
+                    stdout=output,
+                    stderr=output,
+                    start_new_session=True
+                )
+
             s.after(0, s.destroy)
+
         except Exception as e:
-            s.after(0, lambda: s.msg.configure(text=f"Update failed ({type(e).__name__}). Use the manual download instead."))
+            error = str(e)
+
+            with open(log, "a") as f:
+                f.write(traceback.format_exc())
+
+            s.after(0, lambda: s.msg.configure(
+                text=f"Update failed: {error}"))
 
     def export(s):
         p = filedialog.asksaveasfilename(defaultextension=".csv", initialfile="bc-leads.csv")
